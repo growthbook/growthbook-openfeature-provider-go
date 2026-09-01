@@ -8,6 +8,10 @@ This is an OpenFeature provider implementation for [GrowthBook](https://www.grow
 go get github.com/growthbook/growthbook-openfeature-provider-go
 ```
 
+Requires Go 1.22+ (unchanged).
+
+> **Upgrading note:** this provider depends on `growthbook-golang` v0.9.0. If your application also uses `growthbook-golang` directly, note the changes since v0.2.x: `ExperimentCallback` takes a user-context parameter (v0.4.0), targeting conditions are strict about types and hashing matches the JavaScript SDK for non-ASCII ids (v0.7.0), and features API requests default to a 10s timeout, configurable with `WithRequestTimeout` (v0.9.0).
+
 ## Usage
 
 ### Basic Setup
@@ -118,6 +122,17 @@ GrowthBook's evaluation source is mapped onto the standard OpenFeature reasons, 
 The `force` mapping is lossy by necessity: GrowthBook reports `force` for forced rules whether or not the rule carried conditions or rollout coverage, and the result does not include the rule definition. Consumers needing the distinction can read `flagMetadata["source"]` and the rule id.
 
 Flag values are validated rather than coerced. An integer flag satisfies `FloatValue` because widening is lossless, but a fractional value such as `3.9` read through `IntValue` returns a type mismatch rather than silently truncating to `3`.
+
+### Tracking
+
+The provider implements OpenFeature's tracking API, forwarding events to GrowthBook's `LogEvent`. The evaluation context becomes the GrowthBook user context, so events are attributed to the same user your flags are bucketed for.
+
+```go
+details := openfeature.NewTrackingEventDetails(42).Add("sku", "abc-1")
+client.Track(context.Background(), "purchase", evalCtx, details)
+```
+
+The numeric value is folded into the GrowthBook event properties under `value`. Events require an event logger or the GrowthBook tracking plugin on the client; without one GrowthBook logs a warning and drops them.
 
 ### Using In-Memory Feature Flags
 
