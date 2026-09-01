@@ -3,13 +3,18 @@ package growthbook
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
 	gb "github.com/growthbook/growthbook-golang"
 	"github.com/open-feature/go-sdk/openfeature"
 )
+
+// defaultTimeout is how long Init waits for the initial feature load.
+const defaultTimeout = 30 * time.Second
 
 // Provider implements the OpenFeature provider interface for GrowthBook.
 type Provider struct {
@@ -18,6 +23,7 @@ type Provider struct {
 	stateMutex     sync.RWMutex
 	timeout        time.Duration // Timeout for feature loading
 	usesDataSource bool          // Whether the client uses a built-in data source
+	configErr      error         // Deferred construction error, surfaced from Init
 }
 
 // Metadata returns metadata about the provider.
@@ -28,39 +34,33 @@ func (p *Provider) Metadata() openfeature.Metadata {
 }
 
 // NewProvider creates a new instance of the GrowthBook OpenFeature provider.
-// You can specify optional parameters:
-//   - timeout: Time to wait for feature loading during initialization (default: 30s)
-//   - usesDataSource: Whether the client uses a built-in data source that requires loading
+//
+// Configure it with the Option functions:
+//
+//	provider := growthbook.NewProvider(client,
+//	    growthbook.WithTimeout(5*time.Second),
+//	    growthbook.WithDataSource(false),
+//	)
+//
+// Bare time.Duration and bool arguments are still accepted for backwards
+// compatibility; see applyOptions.
+//
+// If gbClient is nil the error is deferred rather than reported here, because
+// this constructor cannot return one: Init will fail with a clear message.
 func NewProvider(gbClient *gb.Client, options ...interface{}) *Provider {
-	if gbClient == nil {
-		// Log warning that a nil client was provided and a default is being created
-		fmt.Println("Warning: nil GrowthBook client provided, creating default empty client")
-		gbClient, _ = gb.NewClient(context.Background())
-	}
-	// Default timeout is 30 seconds
-	loadTimeout := 30 * time.Second
-	// Default to assuming a data source is used
-	usesDataSource := true
+	cfg := applyOptions(options)
 
-	// Process options
-	for _, option := range options {
-		switch opt := option.(type) {
-		case time.Duration:
-			// If a duration is provided, use it as timeout
-			if opt > 0 {
-				loadTimeout = opt
-			}
-		case bool:
-			// If a bool is provided, use it to set usesDataSource
-			usesDataSource = opt
-		}
+	var configErr error
+	if gbClient == nil {
+		configErr = errors.New("no GrowthBook client provided: pass a client built with gb.NewClient")
 	}
 
 	return &Provider{
 		gbClient:       gbClient,
 		state:          openfeature.NotReadyState,
-		timeout:        loadTimeout,
-		usesDataSource: usesDataSource,
+		timeout:        cfg.timeout,
+		usesDataSource: cfg.usesDataSource,
+		configErr:      configErr,
 	}
 }
 
@@ -69,19 +69,25 @@ func (p *Provider) Hooks() []openfeature.Hook {
 	return []openfeature.Hook{}
 }
 
-// Init initializes the provider
-func (p *Provider) Init(evalCtx openfeature.EvaluationContext) error {
+// Init initializes the provider.
+//
+// The evaluation context argument is deliberately unused. The OpenFeature Go
+// SDK merges the global, transaction, client and invocation contexts before
+// every evaluation and hands the provider the result, so applying the global
+// context here as well would only duplicate it.
+func (p *Provider) Init(_ openfeature.EvaluationContext) error {
 	p.stateMutex.Lock()
 	defer p.stateMutex.Unlock()
 
 	// Set state to not ready initially
 	p.state = openfeature.NotReadyState
 
-	// Get attributes from evaluation context
-	attrs := evalCtx.Attributes()
-	if len(attrs) > 0 {
-		//nolint:errcheck
-		p.gbClient.WithAttributes(attrs)
+	if p.configErr != nil {
+		p.state = openfeature.ErrorState
+		return &openfeature.ProviderInitError{
+			ErrorCode: openfeature.ProviderFatalCode,
+			Message:   p.configErr.Error(),
+		}
 	}
 
 	// Only check for feature loading if a data source is being used
@@ -118,313 +124,210 @@ func (p *Provider) Shutdown() {
 	defer p.stateMutex.Unlock()
 
 	// Close the GrowthBook client to clean up resources
-	p.gbClient.Close()
+	if p.gbClient != nil {
+		p.gbClient.Close()
+	}
 
 	// Set state to not ready on shutdown
 	p.state = openfeature.NotReadyState
 }
 
+// resolve runs the shared evaluation pipeline: readiness check, GrowthBook
+// evaluation, missing-flag handling, then conversion of the raw value to the
+// requested type. Each typed *Evaluation method differs only in that final
+// conversion, which is why it is the single parameter here.
+//
+// convert reports whether the GrowthBook value is usable as T. Returning false
+// produces a type mismatch rather than a coerced value.
+func resolve[T any](
+	p *Provider,
+	ctx context.Context,
+	flag string,
+	defaultValue T,
+	evalCtx openfeature.FlattenedContext,
+	typeName string,
+	convert func(interface{}) (T, bool),
+) (T, openfeature.ProviderResolutionDetail) {
+	if p.Status() != openfeature.ReadyState {
+		return defaultValue, openfeature.ProviderResolutionDetail{
+			ResolutionError: openfeature.NewProviderNotReadyResolutionError("GrowthBook provider is not ready"),
+			Reason:          openfeature.ErrorReason,
+		}
+	}
+
+	feature, err := p.evaluateFlag(ctx, flag, evalCtx)
+	if err != nil {
+		return defaultValue, openfeature.ProviderResolutionDetail{
+			ResolutionError: openfeature.NewGeneralResolutionError(err.Error()),
+			Reason:          openfeature.ErrorReason,
+		}
+	}
+
+	if feature == nil || feature.Source == gb.UnknownFeatureResultSource {
+		return defaultValue, openfeature.ProviderResolutionDetail{
+			ResolutionError: openfeature.NewFlagNotFoundResolutionError(fmt.Sprintf("flag '%s' not found", flag)),
+			Reason:          openfeature.ErrorReason,
+		}
+	}
+
+	if feature.Value == nil {
+		return defaultValue, createDefaultResolutionDetail()
+	}
+
+	value, ok := convert(feature.Value)
+	if !ok {
+		return defaultValue, openfeature.ProviderResolutionDetail{
+			ResolutionError: openfeature.NewTypeMismatchResolutionError(
+				fmt.Sprintf("flag '%s' exists but is not %s", flag, typeName)),
+			Reason: openfeature.ErrorReason,
+		}
+	}
+
+	return value, createResolutionDetail(feature)
+}
+
 // BooleanEvaluation evaluates a boolean feature flag.
 func (p *Provider) BooleanEvaluation(ctx context.Context, flag string, defaultValue bool, evalCtx openfeature.FlattenedContext) openfeature.BoolResolutionDetail {
-	// Check if provider is ready
-	if p.Status() != openfeature.ReadyState {
-		return openfeature.BoolResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewProviderNotReadyResolutionError("GrowthBook provider is not ready"),
-				Reason:          openfeature.ErrorReason,
-			},
-		}
-	}
-
-	feature := p.evaluateFlag(ctx, flag, evalCtx)
-
-	// Flag not found
-	if feature == nil || feature.Source == gb.UnknownFeatureResultSource {
-		return openfeature.BoolResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewFlagNotFoundResolutionError(fmt.Sprintf("flag '%s' not found", flag)),
-				Reason:          openfeature.ErrorReason,
-			},
-		}
-	}
-
-	if feature.Value != nil {
-		if value, ok := feature.Value.(bool); ok {
-			return openfeature.BoolResolutionDetail{
-				Value:                    value,
-				ProviderResolutionDetail: createResolutionDetail(feature),
-			}
-		}
-
-		// Type mismatch
-		return openfeature.BoolResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewTypeMismatchResolutionError(
-					fmt.Sprintf("flag '%s' exists but is not a boolean value", flag)),
-				Reason: openfeature.ErrorReason,
-			},
-		}
-	}
-
-	return openfeature.BoolResolutionDetail{
-		Value:                    defaultValue,
-		ProviderResolutionDetail: createDefaultResolutionDetail(),
-	}
+	value, detail := resolve(p, ctx, flag, defaultValue, evalCtx, "a boolean value", asBool)
+	return openfeature.BoolResolutionDetail{Value: value, ProviderResolutionDetail: detail}
 }
 
 // StringEvaluation evaluates a string feature flag.
 func (p *Provider) StringEvaluation(ctx context.Context, flag string, defaultValue string, evalCtx openfeature.FlattenedContext) openfeature.StringResolutionDetail {
-	// Check if provider is ready
-	if p.Status() != openfeature.ReadyState {
-		return openfeature.StringResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewProviderNotReadyResolutionError("GrowthBook provider is not ready"),
-				Reason:          openfeature.ErrorReason,
-			},
-		}
-	}
-
-	feature := p.evaluateFlag(ctx, flag, evalCtx)
-
-	// Flag not found
-	if feature == nil || feature.Source == gb.UnknownFeatureResultSource {
-		return openfeature.StringResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewFlagNotFoundResolutionError(fmt.Sprintf("flag '%s' not found", flag)),
-				Reason:          openfeature.ErrorReason,
-			},
-		}
-	}
-
-	if feature.Value != nil {
-		if value, ok := feature.Value.(string); ok {
-			return openfeature.StringResolutionDetail{
-				Value:                    value,
-				ProviderResolutionDetail: createResolutionDetail(feature),
-			}
-		}
-
-		// Type mismatch
-		return openfeature.StringResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewTypeMismatchResolutionError(
-					fmt.Sprintf("flag '%s' exists but is not a string value", flag)),
-				Reason: openfeature.ErrorReason,
-			},
-		}
-	}
-
-	return openfeature.StringResolutionDetail{
-		Value:                    defaultValue,
-		ProviderResolutionDetail: createDefaultResolutionDetail(),
-	}
+	value, detail := resolve(p, ctx, flag, defaultValue, evalCtx, "a string value", asString)
+	return openfeature.StringResolutionDetail{Value: value, ProviderResolutionDetail: detail}
 }
 
 // FloatEvaluation evaluates a float feature flag.
 func (p *Provider) FloatEvaluation(ctx context.Context, flag string, defaultValue float64, evalCtx openfeature.FlattenedContext) openfeature.FloatResolutionDetail {
-	// Check if provider is ready
-	if p.Status() != openfeature.ReadyState {
-		return openfeature.FloatResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewProviderNotReadyResolutionError("GrowthBook provider is not ready"),
-				Reason:          openfeature.ErrorReason,
-			},
-		}
-	}
-
-	feature := p.evaluateFlag(ctx, flag, evalCtx)
-
-	// Flag not found
-	if feature == nil || feature.Source == gb.UnknownFeatureResultSource {
-		return openfeature.FloatResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewFlagNotFoundResolutionError(fmt.Sprintf("flag '%s' not found", flag)),
-				Reason:          openfeature.ErrorReason,
-			},
-		}
-	}
-
-	if feature.Value != nil {
-		switch v := feature.Value.(type) {
-		case float64:
-			return openfeature.FloatResolutionDetail{
-				Value:                    v,
-				ProviderResolutionDetail: createResolutionDetail(feature),
-			}
-		case float32:
-			return openfeature.FloatResolutionDetail{
-				Value:                    float64(v),
-				ProviderResolutionDetail: createResolutionDetail(feature),
-			}
-		case int:
-			return openfeature.FloatResolutionDetail{
-				Value:                    float64(v),
-				ProviderResolutionDetail: createResolutionDetail(feature),
-			}
-		default:
-			// Type mismatch
-			return openfeature.FloatResolutionDetail{
-				Value: defaultValue,
-				ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-					ResolutionError: openfeature.NewTypeMismatchResolutionError(
-						fmt.Sprintf("flag '%s' exists but is not a numeric value", flag)),
-					Reason: openfeature.ErrorReason,
-				},
-			}
-		}
-	}
-
-	return openfeature.FloatResolutionDetail{
-		Value:                    defaultValue,
-		ProviderResolutionDetail: createDefaultResolutionDetail(),
-	}
+	value, detail := resolve(p, ctx, flag, defaultValue, evalCtx, "a numeric value", asFloat)
+	return openfeature.FloatResolutionDetail{Value: value, ProviderResolutionDetail: detail}
 }
 
 // IntEvaluation evaluates an integer feature flag.
 func (p *Provider) IntEvaluation(ctx context.Context, flag string, defaultValue int64, evalCtx openfeature.FlattenedContext) openfeature.IntResolutionDetail {
-	// Check if provider is ready
-	if p.Status() != openfeature.ReadyState {
-		return openfeature.IntResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewProviderNotReadyResolutionError("GrowthBook provider is not ready"),
-				Reason:          openfeature.ErrorReason,
-			},
-		}
-	}
-
-	feature := p.evaluateFlag(ctx, flag, evalCtx)
-
-	// Flag not found
-	if feature == nil || feature.Source == gb.UnknownFeatureResultSource {
-		return openfeature.IntResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewFlagNotFoundResolutionError(fmt.Sprintf("flag '%s' not found", flag)),
-				Reason:          openfeature.ErrorReason,
-			},
-		}
-	}
-
-	if feature.Value != nil {
-		switch v := feature.Value.(type) {
-		case int64:
-			return openfeature.IntResolutionDetail{
-				Value:                    v,
-				ProviderResolutionDetail: createResolutionDetail(feature),
-			}
-		case int:
-			return openfeature.IntResolutionDetail{
-				Value:                    int64(v),
-				ProviderResolutionDetail: createResolutionDetail(feature),
-			}
-		case float64:
-			return openfeature.IntResolutionDetail{
-				Value:                    int64(v),
-				ProviderResolutionDetail: createResolutionDetail(feature),
-			}
-		default:
-			// Type mismatch
-			return openfeature.IntResolutionDetail{
-				Value: defaultValue,
-				ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-					ResolutionError: openfeature.NewTypeMismatchResolutionError(
-						fmt.Sprintf("flag '%s' exists but is not a numeric value", flag)),
-					Reason: openfeature.ErrorReason,
-				},
-			}
-		}
-	}
-
-	return openfeature.IntResolutionDetail{
-		Value:                    defaultValue,
-		ProviderResolutionDetail: createDefaultResolutionDetail(),
-	}
+	value, detail := resolve(p, ctx, flag, defaultValue, evalCtx, "an integer value", asInt)
+	return openfeature.IntResolutionDetail{Value: value, ProviderResolutionDetail: detail}
 }
 
 // ObjectEvaluation evaluates an object feature flag.
 func (p *Provider) ObjectEvaluation(ctx context.Context, flag string, defaultValue interface{}, evalCtx openfeature.FlattenedContext) openfeature.InterfaceResolutionDetail {
-	// Check if provider is ready
-	if p.Status() != openfeature.ReadyState {
-		return openfeature.InterfaceResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewProviderNotReadyResolutionError("GrowthBook provider is not ready"),
-				Reason:          openfeature.ErrorReason,
-			},
-		}
-	}
+	value, detail := resolve(p, ctx, flag, defaultValue, evalCtx, "an object value", asInterface)
+	return openfeature.InterfaceResolutionDetail{Value: value, ProviderResolutionDetail: detail}
+}
 
-	feature := p.evaluateFlag(ctx, flag, evalCtx)
+func asBool(v interface{}) (bool, bool) {
+	b, ok := v.(bool)
+	return b, ok
+}
 
-	// Flag not found
-	if feature == nil || feature.Source == gb.UnknownFeatureResultSource {
-		return openfeature.InterfaceResolutionDetail{
-			Value: defaultValue,
-			ProviderResolutionDetail: openfeature.ProviderResolutionDetail{
-				ResolutionError: openfeature.NewFlagNotFoundResolutionError(fmt.Sprintf("flag '%s' not found", flag)),
-				Reason:          openfeature.ErrorReason,
-			},
-		}
-	}
+func asString(v interface{}) (string, bool) {
+	s, ok := v.(string)
+	return s, ok
+}
 
-	if feature.Value != nil {
-		return openfeature.InterfaceResolutionDetail{
-			Value:                    feature.Value,
-			ProviderResolutionDetail: createResolutionDetail(feature),
-		}
-	}
-
-	return openfeature.InterfaceResolutionDetail{
-		Value:                    defaultValue,
-		ProviderResolutionDetail: createDefaultResolutionDetail(),
+// asFloat widens the numeric kinds GrowthBook can produce. JSON numbers decode
+// to float64, so that is the common case; the integer kinds are accepted
+// because widening them is lossless.
+func asFloat(v interface{}) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
 	}
 }
 
-// evaluateFlag calls GrowthBook's feature evaluation
-func (p *Provider) evaluateFlag(ctx context.Context, flag string, evalCtx openfeature.FlattenedContext) *gb.FeatureResult {
-	// Set attributes from evalCtx to GrowthBook
-	attr := make(map[string]interface{})
+// asInt accepts integer kinds, and floats only when they carry no fractional
+// part. JSON has a single number type, so an integer flag arrives as float64
+// and must be accepted; 3.9 must not, because silently truncating it to 3
+// returns a value the flag was never set to.
+func asInt(v interface{}) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case float64:
+		if n != math.Trunc(n) || n > math.MaxInt64 || n < math.MinInt64 {
+			return 0, false
+		}
+		return int64(n), true
+	case float32:
+		return asInt(float64(n))
+	default:
+		return 0, false
+	}
+}
 
-	// Convert evalCtx to GrowthBook attributes
-	for k, v := range evalCtx {
-		attr[k] = v
+func asInterface(v interface{}) (interface{}, bool) {
+	return v, true
+}
+
+// evaluateFlag calls GrowthBook's feature evaluation
+func (p *Provider) evaluateFlag(ctx context.Context, flag string, evalCtx openfeature.FlattenedContext) (*gb.FeatureResult, error) {
+	// WithAttributes returns a child client rather than mutating this one, so
+	// the result has to be used. It also reports an error, which would
+	// otherwise leave a nil client to dereference below.
+	client, err := p.gbClient.WithAttributes(toAttributes(evalCtx))
+	if err != nil {
+		return nil, fmt.Errorf("failed to apply evaluation context: %w", err)
 	}
 
-	client, _ := p.gbClient.WithAttributes(attr)
-
-	// Evaluate the feature in GrowthBook
-	return client.EvalFeature(ctx, flag)
+	return client.EvalFeature(ctx, flag), nil
 }
 
 // createResolutionDetail creates a ProviderResolutionDetail from a GrowthBook feature result
 func createResolutionDetail(feature *gb.FeatureResult) openfeature.ProviderResolutionDetail {
-	reason := openfeature.DefaultReason
-	if feature.Source != "" && feature.Source != gb.UnknownFeatureResultSource && feature.Source != gb.DefaultValueResultSource {
-		reason = openfeature.TargetingMatchReason
-	}
-
 	metadata := openfeature.FlagMetadata{
 		"source":     string(feature.Source),
 		"experiment": feature.InExperiment(),
 	}
 
-	// We'll use RuleId as the variant since GrowthBook doesn't have a direct "variation ID" concept
-	variant := feature.RuleId
-
 	return openfeature.ProviderResolutionDetail{
-		Reason:       reason,
-		Variant:      variant,
+		Reason:       reasonFor(feature),
+		Variant:      variantFor(feature),
 		FlagMetadata: metadata,
 	}
+}
+
+// reasonFor maps GrowthBook's evaluation source onto an OpenFeature reason.
+//
+// Every source that was not "unknownFeature" or "defaultValue" used to collapse
+// into TARGETING_MATCH, which reported experiments as targeting matches and
+// left SPLIT unused.
+func reasonFor(feature *gb.FeatureResult) openfeature.Reason {
+	switch feature.Source {
+	case gb.ExperimentResultSource:
+		return openfeature.SplitReason
+	case gb.ForceResultSource, gb.OverrideResultSource, gb.PrerequisiteResultSource:
+		return openfeature.TargetingMatchReason
+	case gb.DefaultValueResultSource:
+		return openfeature.DefaultReason
+	case gb.UnknownFeatureResultSource, gb.CyclicPrerequisiteResultSource:
+		return openfeature.ErrorReason
+	default:
+		return openfeature.UnknownReason
+	}
+}
+
+// variantFor identifies which value the user received. For an experiment that
+// is the assigned variation, not the rule that started it; the rule id is the
+// best available identifier for everything else.
+func variantFor(feature *gb.FeatureResult) string {
+	if feature.ExperimentResult != nil {
+		if key := feature.ExperimentResult.Key; key != "" {
+			return key
+		}
+		return fmt.Sprintf("%d", feature.ExperimentResult.VariationId)
+	}
+	return feature.RuleId
 }
 
 // createDefaultResolutionDetail creates a default ProviderResolutionDetail

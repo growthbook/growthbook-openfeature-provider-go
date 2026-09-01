@@ -19,6 +19,7 @@ import (
     "context"
     "fmt"
     "log"
+    "time"
 
     gb "github.com/growthbook/growthbook-golang"
     gbprovider "github.com/growthbook/growthbook-openfeature-provider-go"
@@ -36,13 +37,18 @@ func main() {
     }
 
     // Create the GrowthBook provider
-    provider := gbprovider.NewProvider(gbClient)
+    provider := gbprovider.NewProvider(gbClient,
+        gbprovider.WithTimeout(5*time.Second),
+    )
 
-    // Register the provider with OpenFeature
-    err = openfeature.SetProvider(provider)
+    // SetProviderAndWait blocks until the provider has loaded features.
+    // openfeature.SetProvider initializes asynchronously, so flags evaluated
+    // immediately afterwards can return PROVIDER_NOT_READY.
+    err = openfeature.SetProviderAndWait(provider)
     if err != nil {
         log.Fatalf("Failed to set provider: %v", err)
     }
+    defer provider.Shutdown()
 
     // Create an OpenFeature client
     client := openfeature.NewClient("example-app")
@@ -62,6 +68,49 @@ func main() {
     }
 }
 ```
+
+### Configuration
+
+`NewProvider` takes option functions:
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `WithTimeout(d)` | 30s | How long `Init` waits for the initial feature load |
+| `WithDataSource(b)` | `true` | Whether the client loads features from a data source. Set `false` for in-memory features, where there is nothing to wait for |
+
+```go
+provider := gbprovider.NewProvider(gbClient,
+    gbprovider.WithTimeout(5*time.Second),
+    gbprovider.WithDataSource(false),
+)
+```
+
+Bare `time.Duration` and `bool` arguments — `NewProvider(client, 5*time.Second, false)` — are still accepted for backwards compatibility, but the option functions are checked at compile time and say what they mean at the call site.
+
+### Evaluation context
+
+GrowthBook buckets users on the `id` attribute. The provider maps OpenFeature's targeting key onto `id`, so a standard evaluation context works:
+
+```go
+evalCtx := openfeature.NewEvaluationContext("user-123", map[string]interface{}{
+    "country": "US",
+})
+```
+
+Setting an `id` attribute explicitly takes precedence over the targeting key. All other attributes pass through to GrowthBook unchanged.
+
+### Evaluation reasons
+
+GrowthBook's evaluation source is mapped onto the standard OpenFeature reasons, with the raw source kept in flag metadata:
+
+| GrowthBook source | Reason | Variant |
+| --- | --- | --- |
+| `experiment` | `SPLIT` | assigned variation |
+| `force`, `override`, `prerequisite` | `TARGETING_MATCH` | rule id |
+| `defaultValue` | `DEFAULT` | rule id, if any |
+| `unknownFeature`, `cyclicPrerequisite` | `ERROR` | |
+
+Flag values are validated rather than coerced. An integer flag satisfies `FloatValue` because widening is lossless, but a fractional value such as `3.9` read through `IntValue` returns a type mismatch rather than silently truncating to `3`.
 
 ### Using In-Memory Feature Flags
 

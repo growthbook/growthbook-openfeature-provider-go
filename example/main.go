@@ -47,11 +47,16 @@ func main() {
 
 	// Create our GrowthBook provider with a 20-second timeout for initialization
 	// The second parameter (true) explicitly indicates that this client uses a data source
-	provider := gbprovider.NewProvider(gbClient, 20*time.Second, true)
+	provider := gbprovider.NewProvider(gbClient,
+		gbprovider.WithTimeout(20*time.Second),
+		gbprovider.WithDataSource(true),
+	)
 
 	// Register with OpenFeature
 	log.Println("Registering GrowthBook provider with OpenFeature...")
-	err = openfeature.SetProvider(provider)
+	// SetProviderAndWait blocks until features are loaded; SetProvider is async
+	// and would let the evaluations below race initialization.
+	err = openfeature.SetProviderAndWait(provider)
 	if err != nil {
 		log.Fatalf("Failed to set provider: %v", err)
 	}
