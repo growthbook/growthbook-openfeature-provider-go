@@ -97,7 +97,9 @@ evalCtx := openfeature.NewEvaluationContext("user-123", map[string]interface{}{
 })
 ```
 
-Setting an `id` attribute explicitly takes precedence over the targeting key. All other attributes pass through to GrowthBook unchanged.
+Setting an `id` attribute explicitly takes precedence over the targeting key. All attributes — including the targeting key under its own `targetingKey` name — pass through to GrowthBook unchanged, so existing rules that reference `targetingKey` directly keep matching.
+
+The evaluation context is layered over attributes configured on the GrowthBook client itself: client-level attributes stay visible to rules unless the context overrides them by name.
 
 ### Evaluation reasons
 
@@ -106,9 +108,14 @@ GrowthBook's evaluation source is mapped onto the standard OpenFeature reasons, 
 | GrowthBook source | Reason | Variant |
 | --- | --- | --- |
 | `experiment` | `SPLIT` | assigned variation |
-| `force`, `override`, `prerequisite` | `TARGETING_MATCH` | rule id |
+| `force` | `TARGETING_MATCH` | rule id |
+| `override` | `STATIC` | rule id |
+| `prerequisite` (blocked) | `DEFAULT` | |
 | `defaultValue` | `DEFAULT` | rule id, if any |
-| `unknownFeature`, `cyclicPrerequisite` | `ERROR` | |
+| `unknownFeature` | `ERROR` (`FLAG_NOT_FOUND`) | |
+| `cyclicPrerequisite` | `ERROR` (`PARSE_ERROR`) | |
+
+The `force` mapping is lossy by necessity: GrowthBook reports `force` for forced rules whether or not the rule carried conditions or rollout coverage, and the result does not include the rule definition. Consumers needing the distinction can read `flagMetadata["source"]` and the rule id.
 
 Flag values are validated rather than coerced. An integer flag satisfies `FloatValue` because widening is lossless, but a fractional value such as `3.9` read through `IntValue` returns a type mismatch rather than silently truncating to `3`.
 

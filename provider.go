@@ -170,6 +170,16 @@ func resolve[T any](
 		}
 	}
 
+	// A cyclic prerequisite carries a nil value, so it has to be recognised
+	// before the nil-value shortcut below or it degrades into a silent DEFAULT.
+	if feature.Source == gb.CyclicPrerequisiteResultSource {
+		return defaultValue, openfeature.ProviderResolutionDetail{
+			ResolutionError: openfeature.NewParseErrorResolutionError(
+				fmt.Sprintf("flag '%s' has a cyclic prerequisite chain", flag)),
+			Reason: openfeature.ErrorReason,
+		}
+	}
+
 	if feature.Value == nil {
 		return defaultValue, createDefaultResolutionDetail()
 	}
@@ -272,10 +282,15 @@ func asInterface(v interface{}) (interface{}, bool) {
 
 // evaluateFlag calls GrowthBook's feature evaluation
 func (p *Provider) evaluateFlag(ctx context.Context, flag string, evalCtx openfeature.FlattenedContext) (*gb.FeatureResult, error) {
-	// WithAttributes returns a child client rather than mutating this one, so
-	// the result has to be used. It also reports an error, which would
+	// WithAttributeOverrides returns a child client rather than mutating this
+	// one, so the result has to be used. It also reports an error, which would
 	// otherwise leave a nil client to dereference below.
-	client, err := p.gbClient.WithAttributes(toAttributes(evalCtx))
+	//
+	// Overrides, not WithAttributes: the evaluation context is layered on top
+	// of attributes configured on the client itself, so rules that depend on
+	// client-level attributes keep matching. WithAttributes would replace the
+	// whole set.
+	client, err := p.gbClient.WithAttributeOverrides(toAttributes(evalCtx))
 	if err != nil {
 		return nil, fmt.Errorf("failed to apply evaluation context: %w", err)
 	}
@@ -306,8 +321,19 @@ func reasonFor(feature *gb.FeatureResult) openfeature.Reason {
 	switch feature.Source {
 	case gb.ExperimentResultSource:
 		return openfeature.SplitReason
-	case gb.ForceResultSource, gb.OverrideResultSource, gb.PrerequisiteResultSource:
+	case gb.ForceResultSource:
+		// Lossy by necessity: GrowthBook reports "force" for forced rules
+		// whether or not the rule had conditions or rollout coverage, and the
+		// FeatureResult does not carry the rule definition. Consumers needing
+		// the distinction can read flagMetadata["source"] and the rule id.
 		return openfeature.TargetingMatchReason
+	case gb.OverrideResultSource:
+		// Overrides are programmatic forces, not user targeting.
+		return openfeature.StaticReason
+	case gb.PrerequisiteResultSource:
+		// A prerequisite-blocked feature returns nil and falls back to the
+		// caller's default, which is a DEFAULT outcome, not a targeting match.
+		return openfeature.DefaultReason
 	case gb.DefaultValueResultSource:
 		return openfeature.DefaultReason
 	case gb.UnknownFeatureResultSource, gb.CyclicPrerequisiteResultSource:

@@ -103,14 +103,17 @@ func TestExplicitIDWinsOverTargetingKey(t *testing.T) {
 	}
 }
 
-func TestTargetingKeyIsNotAlsoPassedThrough(t *testing.T) {
+// The provider forwarded the flattened context verbatim before the id mapping
+// existed, so rules written against a "targetingKey" attribute must keep
+// matching: the key is passed through under its own name as well as mapped.
+func TestTargetingKeyIsAlsoPreservedVerbatim(t *testing.T) {
 	attrs := toAttributes(openfeature.FlattenedContext{openfeature.TargetingKey: "user-123"})
 
 	if attrs["id"] != "user-123" {
 		t.Errorf("expected id to be set from the targeting key, got %v", attrs["id"])
 	}
-	if _, present := attrs[openfeature.TargetingKey]; present {
-		t.Error("targetingKey should not be forwarded as its own GrowthBook attribute")
+	if attrs[openfeature.TargetingKey] != "user-123" {
+		t.Errorf("expected targetingKey to also pass through verbatim, got %v", attrs[openfeature.TargetingKey])
 	}
 }
 
@@ -266,5 +269,87 @@ func TestNilClientFailsInitInsteadOfPrinting(t *testing.T) {
 	}
 	if provider.Status() != openfeature.ErrorState {
 		t.Errorf("expected ErrorState, got %v", provider.Status())
+	}
+}
+
+// --- attribute merging -------------------------------------------------------
+
+// The evaluation context must layer over attributes configured on the client,
+// not replace them: rules depending on client-level attributes silently stopped
+// matching when any evaluation context was supplied.
+func TestClientAttributesSurviveEvaluationContext(t *testing.T) {
+	features := `{"deploy-flag": {"defaultValue": false, "rules": [{"id": "r", "condition": {"deployment": "prod"}, "force": true}]}}`
+	client, err := gb.NewClient(context.Background(),
+		gb.WithJsonFeatures(features),
+		gb.WithAttributes(gb.Attributes{"deployment": "prod"}))
+	if err != nil {
+		t.Fatalf("failed to build GrowthBook client: %v", err)
+	}
+	provider := NewProvider(client, WithDataSource(false), WithTimeout(2*time.Second))
+	if err := provider.Init(openfeature.EvaluationContext{}); err != nil {
+		t.Fatalf("provider init failed: %v", err)
+	}
+	t.Cleanup(provider.Shutdown)
+
+	result := provider.BooleanEvaluation(context.Background(), "deploy-flag", false,
+		openfeature.FlattenedContext{openfeature.TargetingKey: "user-123"})
+
+	if !result.Value {
+		t.Error("the rule on the client-level attribute stopped matching once an evaluation context was supplied")
+	}
+}
+
+func TestEvaluationContextOverridesClientAttribute(t *testing.T) {
+	features := `{"deploy-flag": {"defaultValue": false, "rules": [{"id": "r", "condition": {"deployment": "prod"}, "force": true}]}}`
+	client, err := gb.NewClient(context.Background(),
+		gb.WithJsonFeatures(features),
+		gb.WithAttributes(gb.Attributes{"deployment": "prod"}))
+	if err != nil {
+		t.Fatalf("failed to build GrowthBook client: %v", err)
+	}
+	provider := NewProvider(client, WithDataSource(false), WithTimeout(2*time.Second))
+	if err := provider.Init(openfeature.EvaluationContext{}); err != nil {
+		t.Fatalf("provider init failed: %v", err)
+	}
+	t.Cleanup(provider.Shutdown)
+
+	result := provider.BooleanEvaluation(context.Background(), "deploy-flag", false,
+		openfeature.FlattenedContext{"deployment": "staging"})
+
+	if result.Value {
+		t.Error("an evaluation-context attribute should override the client-level value")
+	}
+}
+
+// --- cyclic prerequisites ----------------------------------------------------
+
+// A cyclic prerequisite carries a nil value, which the nil-value shortcut used
+// to swallow into a plain DEFAULT with no error.
+func TestCyclicPrerequisiteReportsParseError(t *testing.T) {
+	features := `{
+	  "a": {"defaultValue": true, "rules": [{"parentConditions": [{"id": "b", "condition": {"value": true}, "gate": true}]}]},
+	  "b": {"defaultValue": true, "rules": [{"parentConditions": [{"id": "a", "condition": {"value": true}, "gate": true}]}]}
+	}`
+	client, err := gb.NewClient(context.Background(), gb.WithJsonFeatures(features))
+	if err != nil {
+		t.Fatalf("failed to build GrowthBook client: %v", err)
+	}
+	provider := NewProvider(client, WithDataSource(false), WithTimeout(2*time.Second))
+	if err := provider.Init(openfeature.EvaluationContext{}); err != nil {
+		t.Fatalf("provider init failed: %v", err)
+	}
+	t.Cleanup(provider.Shutdown)
+
+	result := provider.BooleanEvaluation(context.Background(), "a", false,
+		openfeature.FlattenedContext{"id": "user-123"})
+
+	if result.Value != false {
+		t.Errorf("expected the default value, got %v", result.Value)
+	}
+	if result.Reason != openfeature.ErrorReason {
+		t.Errorf("expected ERROR for a cyclic prerequisite, got %v", result.Reason)
+	}
+	if result.ResolutionError.Error() == ": " {
+		t.Error("expected a resolution error for a cyclic prerequisite, got none")
 	}
 }

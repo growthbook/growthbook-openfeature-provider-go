@@ -15,14 +15,16 @@ import "github.com/open-feature/go-sdk/openfeature"
 //
 // An explicitly supplied "id" wins over the targeting key, so callers who set
 // both -- the portable pattern across GrowthBook's providers -- keep the
-// attribute they named.
+// attribute they named. The targeting key is also forwarded under its own name
+// for backward compatibility with rules that reference it directly.
 func toAttributes(evalCtx openfeature.FlattenedContext) map[string]interface{} {
-	attrs := make(map[string]interface{}, len(evalCtx))
+	attrs := make(map[string]interface{}, len(evalCtx)+1)
 
+	// Everything passes through unchanged, including the targeting key under
+	// its own name: the provider historically forwarded the flattened context
+	// verbatim, so GrowthBook rules written against a "targetingKey" attribute
+	// must keep matching.
 	for k, v := range evalCtx {
-		if k == openfeature.TargetingKey {
-			continue
-		}
 		attrs[k] = v
 	}
 
