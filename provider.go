@@ -76,21 +76,23 @@ func (p *Provider) Hooks() []openfeature.Hook {
 // every evaluation and hands the provider the result, so applying the global
 // context here as well would only duplicate it.
 func (p *Provider) Init(_ openfeature.EvaluationContext) error {
-	p.stateMutex.Lock()
-	defer p.stateMutex.Unlock()
-
-	// Set state to not ready initially
-	p.state = openfeature.NotReadyState
+	p.setState(openfeature.NotReadyState)
 
 	if p.configErr != nil {
-		p.state = openfeature.ErrorState
+		p.setState(openfeature.ErrorState)
 		return &openfeature.ProviderInitError{
+			// Fatal: a provider constructed without a client can never recover.
 			ErrorCode: openfeature.ProviderFatalCode,
 			Message:   p.configErr.Error(),
 		}
 	}
 
-	// Only check for feature loading if a data source is being used
+	// Only check for feature loading if a data source is being used.
+	//
+	// The state mutex is deliberately not held across this call: SetProvider
+	// initializes asynchronously, and holding the lock through a network fetch
+	// of up to p.timeout would park every concurrent evaluation on Status()
+	// instead of letting it fail fast with PROVIDER_NOT_READY.
 	if p.usesDataSource {
 		// Create a context with a reasonable timeout for loading features
 		ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
@@ -98,17 +100,27 @@ func (p *Provider) Init(_ openfeature.EvaluationContext) error {
 
 		// If the client has a data source, ensure it's loaded
 		if err := p.gbClient.EnsureLoaded(ctx); err != nil {
-			p.state = openfeature.ErrorState
+			p.setState(openfeature.ErrorState)
 			return &openfeature.ProviderInitError{
-				ErrorCode: openfeature.ProviderFatalCode,
+				// Not fatal: a transient fetch failure at startup is
+				// recoverable, and the caller of SetProviderAndWait can retry
+				// registration. Fatal would tell the SDK never to use the
+				// provider again.
+				ErrorCode: openfeature.GeneralCode,
 				Message:   fmt.Sprintf("failed to load GrowthBook features: %v", err),
 			}
 		}
 	}
 
 	// Mark as ready
-	p.state = openfeature.ReadyState
+	p.setState(openfeature.ReadyState)
 	return nil
+}
+
+func (p *Provider) setState(state openfeature.State) {
+	p.stateMutex.Lock()
+	defer p.stateMutex.Unlock()
+	p.state = state
 }
 
 // Status returns the current provider status
@@ -303,6 +315,13 @@ func createResolutionDetail(feature *gb.FeatureResult) openfeature.ProviderResol
 	metadata := openfeature.FlagMetadata{
 		"source":     string(feature.Source),
 		"experiment": feature.InExperiment(),
+	}
+	// The rule that produced the value, when one did. For experiments the
+	// variant carries the variation, so this is the only place the rule id
+	// surfaces; it is also what lets consumers disambiguate the lossy "force"
+	// source. Matches the JS providers' flagMetadata.ruleId.
+	if feature.RuleId != "" {
+		metadata["ruleId"] = feature.RuleId
 	}
 
 	return openfeature.ProviderResolutionDetail{

@@ -150,6 +150,71 @@ func TestForcedRuleReportsTargetingMatch(t *testing.T) {
 	if result.Variant != "forced-rule" {
 		t.Errorf("expected the rule id as the variant, got %q", result.Variant)
 	}
+	if got := result.FlagMetadata["ruleId"]; got != "forced-rule" {
+		t.Errorf("expected the rule id in flag metadata, got %v", got)
+	}
+}
+
+// For experiments the variant carries the variation, so the rule id must still
+// be reachable through flag metadata (parity with the JS providers).
+func TestExperimentExposesRuleIDInMetadata(t *testing.T) {
+	provider := newParityProvider(t)
+
+	result := provider.StringEvaluation(context.Background(), "exp-flag", "fallback",
+		openfeature.FlattenedContext{"id": "user-123"})
+
+	if got := result.FlagMetadata["ruleId"]; got != "exp-rule" {
+		t.Errorf("expected the experiment rule id in flag metadata, got %v", got)
+	}
+}
+
+// A plain default has no producing rule, so metadata must not carry an empty one.
+func TestDefaultOmitsRuleIDFromMetadata(t *testing.T) {
+	provider := newParityProvider(t)
+
+	result := provider.BooleanEvaluation(context.Background(), "plain-flag", false,
+		openfeature.FlattenedContext{"id": "user-123"})
+
+	if _, present := result.FlagMetadata["ruleId"]; present {
+		t.Errorf("expected no ruleId for a plain default, got %v", result.FlagMetadata["ruleId"])
+	}
+}
+
+// Init must not hold the state lock across the feature fetch: concurrent
+// evaluations should fail fast with PROVIDER_NOT_READY, not block until the
+// fetch finishes or times out.
+func TestEvaluationsFailFastDuringSlowInit(t *testing.T) {
+	// An unreachable address makes EnsureLoaded block until the deadline.
+	client, err := gb.NewClient(context.Background(),
+		gb.WithApiHost("http://127.0.0.1:1"),
+		gb.WithClientKey("sdk-test"))
+	if err != nil {
+		t.Fatalf("failed to build GrowthBook client: %v", err)
+	}
+	provider := NewProvider(client, WithTimeout(3*time.Second), WithDataSource(true))
+	t.Cleanup(provider.Shutdown)
+
+	initDone := make(chan struct{})
+	go func() {
+		defer close(initDone)
+		_ = provider.Init(openfeature.EvaluationContext{})
+	}()
+
+	// Give Init a moment to be inside the fetch.
+	time.Sleep(100 * time.Millisecond)
+
+	start := time.Now()
+	result := provider.BooleanEvaluation(context.Background(), "plain-flag", false,
+		openfeature.FlattenedContext{"id": "user-123"})
+	elapsed := time.Since(start)
+
+	if elapsed > 500*time.Millisecond {
+		t.Errorf("evaluation blocked for %v during init; expected a fast PROVIDER_NOT_READY", elapsed)
+	}
+	if result.Reason != openfeature.ErrorReason {
+		t.Errorf("expected ERROR reason during init, got %v", result.Reason)
+	}
+	<-initDone
 }
 
 func TestDefaultValueReportsDefault(t *testing.T) {
