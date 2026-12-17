@@ -185,7 +185,10 @@ func TestEvaluateFlag(t *testing.T) {
 	fmt.Printf("DEBUG: Direct GrowthBook evaluation for bool-flag: %+v\n", directResult)
 
 	// Test our evaluateFlag method
-	feature := provider.evaluateFlag(context.Background(), "bool-flag", flattenedCtx)
+	feature, evalErr := provider.evaluateFlag(context.Background(), "bool-flag", flattenedCtx)
+	if evalErr != nil {
+		t.Fatalf("evaluateFlag returned an error: %v", evalErr)
+	}
 	fmt.Printf("DEBUG: evaluateFlag result for bool-flag: %+v\n", feature)
 
 	if feature == nil {
@@ -227,7 +230,10 @@ func TestEvaluateFlagWithRule(t *testing.T) {
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			directResult := provider.evaluateFlag(context.Background(), "rules-test", tt.evaluationContext)
+			directResult, evalErr := provider.evaluateFlag(context.Background(), "rules-test", tt.evaluationContext)
+			if evalErr != nil {
+				t.Fatalf("evaluateFlag returned an error: %v", evalErr)
+			}
 
 			if tt.expectedResult != directResult.On {
 				t.Errorf("evaluateFlag returned %v, expected %v", directResult.On, tt.expectedResult)
