@@ -103,6 +103,8 @@ evalCtx := openfeature.NewEvaluationContext("user-123", map[string]interface{}{
 
 Setting an `id` attribute explicitly takes precedence over the targeting key. All attributes — including the targeting key under its own `targetingKey` name — pass through to GrowthBook unchanged, so existing rules that reference `targetingKey` directly keep matching.
 
+The one exception is `time.Time` values: GrowthBook compares dates as strings, so they are sent as UTC ISO 8601 strings such as `2026-06-01T12:00:00.000Z`.
+
 The evaluation context is layered over attributes configured on the GrowthBook client itself: client-level attributes stay visible to rules unless the context overrides them by name.
 
 ### Evaluation reasons
