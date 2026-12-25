@@ -36,6 +36,38 @@ const parityFeatures = `{
       "hashAttribute": "id"
     }]
   },
+  "date-flag": {
+    "defaultValue": false,
+    "rules": [{
+      "id": "date-rule",
+      "condition": {"signupDate": {"$gt": "2026-01-01T00:00:00.000Z"}},
+      "force": true
+    }]
+  },
+  "nested-date-flag": {
+    "defaultValue": false,
+    "rules": [{
+      "id": "nested-date-rule",
+      "condition": {"company.createdAt": {"$gt": "2026-01-01T00:00:00.000Z"}},
+      "force": true
+    }]
+  },
+  "date-list-flag": {
+    "defaultValue": false,
+    "rules": [{
+      "id": "date-list-rule",
+      "condition": {"visits": {"$elemMatch": {"$gt": "2026-01-01T00:00:00.000Z"}}},
+      "force": true
+    }]
+  },
+  "order-date-flag": {
+    "defaultValue": false,
+    "rules": [{
+      "id": "order-date-rule",
+      "condition": {"orders": {"$elemMatch": {"placedAt": {"$gt": "2026-01-01T00:00:00.000Z"}}}},
+      "force": true
+    }]
+  },
   "plain-flag": {"defaultValue": true},
   "int-flag": {"defaultValue": 42},
   "fractional-flag": {"defaultValue": 3.9}
@@ -114,6 +146,63 @@ func TestTargetingKeyIsAlsoPreservedVerbatim(t *testing.T) {
 	}
 	if attrs[openfeature.TargetingKey] != "user-123" {
 		t.Errorf("expected targetingKey to also pass through verbatim, got %v", attrs[openfeature.TargetingKey])
+	}
+}
+
+// --- datetimes -------------------------------------------------------------
+
+// OpenFeature contexts may carry datetimes, but GrowthBook reads a time.Time as
+// null, so a date rule never matched and the flag silently returned its default.
+func TestDatetimeAttributesMatchDateRules(t *testing.T) {
+	provider := newParityProvider(t)
+
+	after := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	before := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
+	// Local date is 2026, but the instant is still 2025 in UTC.
+	beforeInUTC := time.Date(2026, 1, 1, 1, 0, 0, 0, time.FixedZone("UTC+2", 2*60*60))
+
+	tests := []struct {
+		name  string
+		flag  string
+		attrs openfeature.FlattenedContext
+		want  bool
+	}{
+		{"ISO string", "date-flag", openfeature.FlattenedContext{"signupDate": "2026-06-01T12:00:00.000Z"}, true},
+		{"time.Time after", "date-flag", openfeature.FlattenedContext{"signupDate": after}, true},
+		{"time.Time before", "date-flag", openfeature.FlattenedContext{"signupDate": before}, false},
+		{"time.Time before once in UTC", "date-flag", openfeature.FlattenedContext{"signupDate": beforeInUTC}, false},
+		{"pointer", "date-flag", openfeature.FlattenedContext{"signupDate": &after}, true},
+		{"nil pointer", "date-flag", openfeature.FlattenedContext{"signupDate": (*time.Time)(nil)}, false},
+		{"nested", "nested-date-flag", openfeature.FlattenedContext{"company": map[string]interface{}{"createdAt": after}}, true},
+		{"list", "date-list-flag", openfeature.FlattenedContext{"visits": []interface{}{before, after}}, true},
+		{"typed list", "date-list-flag", openfeature.FlattenedContext{"visits": []time.Time{before, after}}, true},
+		{"typed map", "nested-date-flag", openfeature.FlattenedContext{"company": map[string]time.Time{"createdAt": after}}, true},
+		{"list of maps", "order-date-flag", openfeature.FlattenedContext{"orders": []map[string]interface{}{{"placedAt": after}}}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := provider.BooleanEvaluation(context.Background(), tt.flag, false, tt.attrs)
+			if result.Value != tt.want {
+				t.Errorf("expected %v, got %v (reason %v)", tt.want, result.Value, result.Reason)
+			}
+		})
+	}
+}
+
+// The context belongs to the caller, who may reuse it for other providers.
+func TestDatetimeConversionLeavesContextUntouched(t *testing.T) {
+	createdAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	company := map[string]interface{}{"createdAt": createdAt}
+	visits := []interface{}{createdAt}
+
+	toAttributes(openfeature.FlattenedContext{"company": company, "visits": visits})
+
+	if company["createdAt"] != createdAt {
+		t.Errorf("expected the nested map to be left alone, got %v", company["createdAt"])
+	}
+	if visits[0] != createdAt {
+		t.Errorf("expected the list to be left alone, got %v", visits[0])
 	}
 }
 

@@ -117,6 +117,23 @@ func TestTrackAttributesEventToTargetingKey(t *testing.T) {
 	}
 }
 
+func TestTrackSendsDatetimeAttributesAsISOStrings(t *testing.T) {
+	provider, logger := newTrackingProvider(t)
+
+	evalCtx := openfeature.NewEvaluationContext("user-123", map[string]interface{}{
+		"signupDate": time.Date(2026, 6, 1, 14, 0, 0, 0, time.FixedZone("UTC+2", 2*60*60)),
+	})
+	provider.Track(context.Background(), "purchase", evalCtx, openfeature.NewTrackingEventDetails(0))
+
+	events := logger.recorded()
+	if len(events) != 1 {
+		t.Fatalf("expected exactly one logged event, got %d", len(events))
+	}
+	if got := events[0].attributes["signupDate"]; got != "2026-06-01T12:00:00.000Z" {
+		t.Errorf("expected signupDate as a UTC ISO string, got %v", got)
+	}
+}
+
 func TestTrackBeforeInitIsANoOp(t *testing.T) {
 	logger := &recordingLogger{}
 	client, err := gb.NewClient(context.Background(),
